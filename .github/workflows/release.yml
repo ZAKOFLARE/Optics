@@ -12,17 +12,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # ---------------------------------------------------------------- Linux / Windows
   build:
     name: 构建 ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu,  apt: "",                 bin: optics }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, apt: "musl-tools",       bin: optics }
-          - { os: ubuntu-latest, target: x86_64-pc-windows-gnu,     apt: "mingw-w64",        bin: optics.exe, ext: ".exe" }
-          - { os: macos-latest,  target: aarch64-apple-darwin,      apt: "",                 bin: optics }
-          - { os: macos-latest,  target: x86_64-apple-darwin,       apt: "",                 bin: optics }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu,  apt: "",           bin: optics }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, apt: "musl-tools", bin: optics }
+          - { os: ubuntu-latest, target: x86_64-pc-windows-gnu,     apt: "mingw-w64",  bin: optics.exe, ext: ".exe" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -61,9 +60,47 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # ---------------------------------------------------------------- macOS
+  # 两个 macOS 目标合并进同一个 job：macos-latest 既是 arm64 又能产 x86_64，
+  # 且并行两个 macOS job 会抢同一个受限的 arm64 runner 池 → 排队超过 15 分钟会被取消。
+  build-macos:
+    name: 构建 macOS（aarch64 + x86_64）
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 Rust 工具链（双目标）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: 缓存 Cargo 构建产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: 构建两个 macOS 目标
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$t"
+            cp "target/$t/release/optics" "dist/optics-$t"
+          done
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: optics-macos
+          path: dist/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- Release
   release:
     name: 发布 GitHub Release
-    needs: build
+    needs: [build, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
