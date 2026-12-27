@@ -52,6 +52,14 @@ fn is_file_target(t: &str) -> bool {
 }
 
 impl LogSink {
+    /// 这个请求有没有可能写访问日志（关闭时跳过 VarCtx 构造，热路径省一大截）
+    pub fn enabled_for(&self, loc_target: Option<&str>) -> bool {
+        match loc_target {
+            Some(t) => normalize_target(t).is_some(),
+            None => self.global_path.is_some(),
+        }
+    }
+
     pub fn new(cfg: &Config, base_dir: &Path) -> Arc<Self> {
         let s = &cfg.server;
         let global_path = normalize_target(&s.access_log);

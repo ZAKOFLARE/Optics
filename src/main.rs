@@ -8,6 +8,8 @@ mod config;
 mod control;
 mod fcgi;
 mod filters;
+mod h1;
+mod hclient;
 mod http;
 mod log;
 mod mail;

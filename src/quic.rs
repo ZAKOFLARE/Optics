@@ -6,8 +6,8 @@ use crate::router::{self, ConnInfo};
 use crate::state::{App, Runtime};
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use futures_util::StreamExt;
 use http::{Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -166,13 +166,12 @@ where
     } else {
         router::handle_http(app.clone(), rt, conn, parts, body).await
     };
-    let resp: Response<RespBody> = out.into_response();
+    let OutResp { status, headers, body, .. } = out;
 
     // 写回 h3：过滤逐跳头
-    let (parts, mut body) = resp.into_parts();
-    let mut builder = Response::builder().status(parts.status);
+    let mut builder = Response::builder().status(status);
     if let Some(h) = builder.headers_mut() {
-        for (k, v) in parts.headers.iter() {
+        for (k, v) in headers.iter() {
             if matches!(k.as_str(), "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade") {
                 continue;
             }
@@ -185,27 +184,35 @@ where
         tracing::debug!(error = %e, "h3 发送响应头失败");
         return Ok(());
     }
-    while let Some(frame) = body.frame().await {
-        match frame {
-            Ok(f) => {
-                if let Ok(data) = f.into_data() {
-                    if !data.is_empty() {
-                        if let Err(e) = send.send_data(data).await {
-                            tracing::debug!(error = %e, "h3 发送响应体失败");
-                            return Ok(());
-                        }
-                    }
+    match body {
+        Payload::Full(b) => {
+            if !b.is_empty() {
+                if let Err(e) = send.send_data(b).await {
+                    tracing::debug!(error = %e, "h3 发送响应体失败");
+                    return Ok(());
                 }
             }
-            Err(_) => break,
+        }
+        Payload::Stream(mut s) => {
+            while let Some(item) = s.next().await {
+                match item {
+                    Ok(BodyFrame::Data(d)) => {
+                        if !d.is_empty() {
+                            if let Err(e) = send.send_data(d).await {
+                                tracing::debug!(error = %e, "h3 发送响应体失败");
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Ok(BodyFrame::Trailers(t)) => {
+                        let _ = send.send_trailers(t).await;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
         }
     }
     let _ = send.finish().await;
     Ok(())
-}
-
-/// 让 h3 的 Connection 在编译期确认我们没用到未启用的 BodyExt 方法
-#[allow(dead_code)]
-fn _touch(b: Full<Bytes>) -> impl http_body::Body<Data = Bytes> {
-    b.map_err(|never| match never {})
 }

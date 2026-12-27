@@ -1,13 +1,12 @@
 //! 接入层：SO_REUSEPORT 监听、PROXY protocol v1/v2、TLS 握手、h2c 嗅探、
 //! HTTP/1.1 与 HTTP/2 服务循环；每条连接共用同一套 router 管线。
 
+use crate::resp::{BodyFrame, BoxError, OutResp, Payload};
 use crate::router::{self, ConnInfo};
-use crate::state::{App, Runtime};
+use crate::state::App;
 use crate::tls::TlsMaterial;
-use http::{Request, Response};
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use futures_util::StreamExt;
+use http::Response;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -273,27 +272,106 @@ async fn serve_h1<Io>(app: Arc<App>, conn: ConnInfo, io: Io)
 where
     Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let hdr_timeout = Duration::from_secs(app.runtime().cfg.server.client_header_timeout_secs.max(1));
-    let conn_for_service = conn.clone();
-    let app_for_service = app.clone();
-    let service = service_fn(move |req: Request<Incoming>| {
-        let app = app_for_service.clone();
-        let conn = conn_for_service.clone();
-        async move {
-            let rt: Arc<Runtime> = app.runtime();
-            let resp = router::handle_request(app.clone(), rt, conn, req).await;
-            Ok::<Response<crate::resp::RespBody>, std::convert::Infallible>(resp)
+    crate::h1::serve_h1(app, conn, io).await;
+}
+
+fn h2_body(recv: h2::RecvStream) -> crate::resp::RespBody {
+    struct St {
+        r: h2::RecvStream,
+        data_done: bool,
+        trailers_done: bool,
+    }
+    let st = futures_util::stream::unfold(St { r: recv, data_done: false, trailers_done: false }, |mut st| async move {
+        if !st.data_done {
+            match st.r.data().await {
+                Some(Ok(chunk)) => {
+                    let n = chunk.len();
+                    if let Err(e) = st.r.flow_control().release_capacity(n) {
+                        st.data_done = true;
+                        return Some((Err(Box::new(e) as BoxError), st));
+                    }
+                    return Some((Ok(BodyFrame::Data(chunk)), st));
+                }
+                Some(Err(e)) => {
+                    st.data_done = true;
+                    return Some((Err(Box::new(e) as BoxError), st));
+                }
+                None => st.data_done = true,
+            }
         }
+        if !st.trailers_done {
+            st.trailers_done = true;
+            match st.r.trailers().await {
+                Ok(Some(t)) if !t.is_empty() => return Some((Ok(BodyFrame::Trailers(t)), st)),
+                Ok(_) => {}
+                Err(e) => return Some((Err(Box::new(e) as BoxError), st)),
+            }
+        }
+        None
     });
-    let mut builder = hyper::server::conn::http1::Builder::new();
-    builder
-        .timer(TokioTimer::new())
-        .keep_alive(true)
-        .header_read_timeout(hdr_timeout)
-        .max_buf_size(64 * 1024);
-    let result = builder.serve_connection(TokioIo::new(io), service).with_upgrades().await;
-    if let Err(e) = result {
-        tracing::debug!(conn = conn.conn_id, error = %e, "HTTP/1.1 连接结束");
+    crate::resp::frame_stream(st)
+}
+
+async fn send_h2_response(out: OutResp, mut respond: h2::server::SendResponse<bytes::Bytes>) {
+    let OutResp { status, headers, body, .. } = out;
+    let mut builder = Response::builder().status(status);
+    if let Some(h) = builder.headers_mut() {
+        for (k, v) in headers.iter() {
+            if matches!(k.as_str(), "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade") {
+                continue;
+            }
+            h.append(k.clone(), v.clone());
+        }
+    }
+    let head = match builder.body(()) {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+    match body {
+        Payload::Full(b) => {
+            let end = b.is_empty();
+            let mut send = match respond.send_response(head, end) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::debug!(error = %e, "h2 发送响应头失败");
+                    return;
+                }
+            };
+            if !end {
+                let _ = send.send_data(b, true);
+            }
+        }
+        Payload::Stream(mut s) => {
+            let mut send = match respond.send_response(head, false) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::debug!(error = %e, "h2 发送响应头失败");
+                    return;
+                }
+            };
+            let mut ended = false;
+            while let Some(item) = s.next().await {
+                match item {
+                    Ok(BodyFrame::Data(d)) => {
+                        if !d.is_empty() && send.send_data(d, false).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(BodyFrame::Trailers(t)) => {
+                        let _ = send.send_trailers(t);
+                        ended = true;
+                        break;
+                    }
+                    Err(_) => {
+                        send.send_reset(h2::Reason::INTERNAL_ERROR);
+                        return;
+                    }
+                }
+            }
+            if !ended {
+                let _ = send.send_data(bytes::Bytes::new(), true);
+            }
+        }
     }
 }
 
@@ -301,23 +379,32 @@ async fn serve_h2<Io>(app: Arc<App>, conn: ConnInfo, io: Io)
 where
     Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let conn_for_service = conn.clone();
-    let app_for_service = app.clone();
-    let service = service_fn(move |req: Request<Incoming>| {
-        let app = app_for_service.clone();
-        let conn = conn_for_service.clone();
-        async move {
-            let rt: Arc<Runtime> = app.runtime();
-            let resp = router::handle_request(app.clone(), rt, conn, req).await;
-            Ok::<Response<crate::resp::RespBody>, std::convert::Infallible>(resp)
+    let mut h2conn = match h2::server::handshake(io).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!(conn = conn.conn_id, error = %e, "HTTP/2 握手失败");
+            return;
         }
-    });
-    let result = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-        .max_concurrent_streams(512)
-        .serve_connection(TokioIo::new(io), service)
-        .await;
-    if let Err(e) = result {
-        tracing::debug!(conn = conn.conn_id, error = %e, "HTTP/2 连接结束");
+    };
+    loop {
+        match h2conn.accept().await {
+            Some(Ok((req, respond))) => {
+                let app2 = app.clone();
+                let conn2 = conn.clone();
+                tokio::spawn(async move {
+                    let (parts, recv) = req.into_parts();
+                    let body = h2_body(recv);
+                    let rt = app2.runtime();
+                    let out = router::handle_http(app2.clone(), rt, conn2, parts, body).await;
+                    send_h2_response(out, respond).await;
+                });
+            }
+            Some(Err(e)) => {
+                tracing::debug!(conn = conn.conn_id, error = %e, "HTTP/2 连接结束");
+                break;
+            }
+            None => break,
+        }
     }
 }
 

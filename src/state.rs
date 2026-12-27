@@ -13,7 +13,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // 解析后的作用域（server / location 继承合并 + 默认值落地）
@@ -643,7 +643,7 @@ pub enum LocKind {
 pub struct LocationRt {
     pub cfg: Location,
     pub kind: LocKind,
-    pub scope: ScopeRt,
+    pub scope: Arc<ScopeRt>,
     pub internal: bool,
 }
 
@@ -652,7 +652,7 @@ pub struct VhostRt {
     pub listen: Vec<String>,
     pub hosts: Vec<String>,
     pub default: bool,
-    pub scope: ScopeRt,
+    pub scope: Arc<ScopeRt>,
     pub server_rewrites: Vec<RewriteRule>,
     pub server_ifs: Vec<IfBlock>,
     pub server_sets: Vec<SetVar>,
@@ -666,19 +666,19 @@ impl VhostRt {
     fn host_score(&self, host: &str) -> Option<(u8, usize)> {
         let mut best: Option<(u8, usize)> = None;
         for h in &self.hosts {
-            let h = h.to_ascii_lowercase();
             if h == "_" || h == "*" {
                 best = Some(best.map_or((1, 0), |b| b.max((1, 0))));
                 continue;
             }
             if let Some(suffix) = h.strip_prefix("*.") {
-                let full = format!(".{suffix}");
+                let full = format!(".{}", suffix.to_ascii_lowercase());
                 if host.ends_with(&full) && host.len() > full.len() {
                     let c = (2, h.len());
                     best = Some(best.map_or(c, |b| b.max(c)));
                 }
-            } else if h == host {
-                best = Some(best.map_or((3, h.len()), |b| b.max((3, h.len()))));
+            } else if h.eq_ignore_ascii_case(host) {
+                let c = (3, h.len());
+                best = Some(best.map_or(c, |b| b.max(c)));
             }
         }
         best
@@ -1226,16 +1226,30 @@ impl Drop for ConnGuard {
 // ---------------------------------------------------------------------------
 
 pub struct FileCacheEntry {
+    /// 校验过的规范路径（canonicalize 结果，缓存命中时免再次解析）
+    pub path: PathBuf,
     pub mtime: std::time::SystemTime,
     pub size: u64,
     pub data: Option<bytes::Bytes>,
-    pub content_type: String,
-    pub etag: String,
-    pub last_modified: String,
-    pub last_used: Instant,
-    pub expires_at: Instant,
-    pub uses: u32,
+    pub etag: Arc<str>,
+    pub last_modified: Arc<str>,
     pub is_dir: bool,
+}
+
+const FILE_CACHE_SHARDS: usize = 64;
+
+struct CachedFile {
+    entry: Arc<FileCacheEntry>,
+    last_used_ms: std::sync::atomic::AtomicU64,
+    expires_at_ms: u64,
+}
+
+struct FileShard {
+    map: HashMap<PathBuf, Arc<CachedFile>>,
+    seen: HashMap<PathBuf, u32>,
+    bytes: usize,
+    hits: u64,
+    misses: u64,
 }
 
 pub struct OpenFileCache {
@@ -1245,19 +1259,15 @@ pub struct OpenFileCache {
     pub valid_secs: u64,
     pub inactive_secs: u64,
     pub min_uses: u32,
-    inner: Mutex<FileCacheInner>,
-}
-
-struct FileCacheInner {
-    map: HashMap<PathBuf, FileCacheEntry>,
-    seen: HashMap<PathBuf, u32>,
-    bytes: usize,
-    hits: u64,
-    misses: u64,
+    shards: Vec<Mutex<FileShard>>,
 }
 
 impl OpenFileCache {
     pub fn new(cfg: &OpenFileCacheSection) -> Arc<Self> {
+        let mut shards = Vec::with_capacity(FILE_CACHE_SHARDS);
+        for _ in 0..FILE_CACHE_SHARDS {
+            shards.push(Mutex::new(FileShard { map: HashMap::new(), seen: HashMap::new(), bytes: 0, hits: 0, misses: 0 }));
+        }
         Arc::new(Self {
             max: cfg.max,
             max_file_bytes: cfg.max_file_bytes,
@@ -1265,76 +1275,85 @@ impl OpenFileCache {
             valid_secs: cfg.valid_secs.max(1),
             inactive_secs: cfg.inactive_secs.max(1),
             min_uses: cfg.min_uses.max(1),
-            inner: Mutex::new(FileCacheInner { map: HashMap::new(), seen: HashMap::new(), bytes: 0, hits: 0, misses: 0 }),
+            shards,
         })
     }
 
-    pub fn get(&self, path: &Path) -> Option<FileCacheEntry> {
+    #[inline]
+    fn shard_idx(&self, p: &Path) -> usize {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in p.as_os_str().as_encoded_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        (h as usize) & (FILE_CACHE_SHARDS - 1)
+    }
+
+    /// 命中返回共享条目（Arc 克隆，无字符串/字节分配）
+    pub fn get(&self, path: &Path) -> Option<Arc<FileCacheEntry>> {
         if self.max == 0 {
             return None;
         }
-        let mut inner = self.inner.lock().unwrap();
-        let expired = match inner.map.get(path) {
-            Some(e) => Instant::now() >= e.expires_at || e.last_used.elapsed().as_secs() > self.inactive_secs,
+        let now = crate::util::now_millis() as u64;
+        let mut sh = self.shards[self.shard_idx(path)].lock().unwrap();
+        let expired = match sh.map.get(path) {
+            Some(cf) => now >= cf.expires_at_ms || now.saturating_sub(cf.last_used_ms.load(Ordering::Relaxed)) > self.inactive_secs * 1000,
             None => {
-                inner.misses += 1;
+                sh.misses += 1;
                 return None;
             }
         };
         if expired {
-            if let Some(e) = inner.map.remove(path) {
-                inner.bytes = inner.bytes.saturating_sub(e.data.as_ref().map(|d| d.len()).unwrap_or(0));
+            if let Some(cf) = sh.map.remove(path) {
+                sh.bytes = sh.bytes.saturating_sub(cf.entry.data.as_ref().map(|d| d.len()).unwrap_or(0));
             }
-            inner.misses += 1;
+            sh.misses += 1;
             return None;
         }
-        let out = {
-            let e = inner.map.get_mut(path)?;
-            e.last_used = Instant::now();
-            FileCacheEntry {
-                mtime: e.mtime,
-                size: e.size,
-                data: e.data.clone(),
-                content_type: e.content_type.clone(),
-                etag: e.etag.clone(),
-                last_modified: e.last_modified.clone(),
-                last_used: e.last_used,
-                expires_at: e.expires_at,
-                uses: e.uses,
-                is_dir: e.is_dir,
-            }
+        let entry = {
+            let cf = sh.map.get(path)?;
+            cf.last_used_ms.store(now, Ordering::Relaxed);
+            cf.entry.clone()
         };
-        inner.hits += 1;
-        Some(out)
+        sh.hits += 1;
+        Some(entry)
     }
 
     pub fn put(&self, path: PathBuf, mut entry: FileCacheEntry, cache_data: bool) {
         if self.max == 0 {
             return;
         }
-        let data_len = if cache_data { entry.data.as_ref().map(|d| d.len()).unwrap_or(0) } else { 0 };
-        if data_len > self.max_file_bytes {
+        if cache_data && entry.data.as_ref().map(|d| d.len()).unwrap_or(0) > self.max_file_bytes {
             entry.data = None;
         }
-        let mut inner = self.inner.lock().unwrap();
+        let idx = self.shard_idx(&path);
+        let now = crate::util::now_millis() as u64;
+        let mut sh = self.shards[idx].lock().unwrap();
         // min_uses：同一路径未达到最少使用次数前只计数、不建缓存
-        let seen = inner.seen.entry(path.clone()).or_insert(0);
+        let seen = sh.seen.entry(path.clone()).or_insert(0);
         *seen += 1;
         if *seen < self.min_uses {
             return;
         }
-        inner.seen.remove(&path);
-        if let Some(old) = inner.map.remove(&path) {
-            inner.bytes = inner.bytes.saturating_sub(old.data.as_ref().map(|d| d.len()).unwrap_or(0));
+        sh.seen.remove(&path);
+        if let Some(old) = sh.map.remove(&path) {
+            sh.bytes = sh.bytes.saturating_sub(old.entry.data.as_ref().map(|d| d.len()).unwrap_or(0));
         }
-        inner.bytes += entry.data.as_ref().map(|d| d.len()).unwrap_or(0);
-        inner.map.insert(path, entry);
-        while inner.map.len() > self.max || inner.bytes > self.max_bytes {
-            let oldest = inner.map.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone());
+        sh.bytes += entry.data.as_ref().map(|d| d.len()).unwrap_or(0);
+        let expires_at_ms = now + self.valid_secs * 1000;
+        sh.map.insert(
+            path,
+            Arc::new(CachedFile { entry: Arc::new(entry), last_used_ms: std::sync::atomic::AtomicU64::new(now), expires_at_ms }),
+        );
+        // 分片级淘汰：每片配额约 总数/64，避免全局锁竞争又控制内存
+        let max_per = (self.max / FILE_CACHE_SHARDS).max(1) + 1;
+        let bytes_per = (self.max_bytes / FILE_CACHE_SHARDS).max(64 * 1024);
+        while sh.map.len() > max_per || sh.bytes > bytes_per {
+            let oldest = sh.map.iter().min_by_key(|(_, cf)| cf.last_used_ms.load(Ordering::Relaxed)).map(|(k, _)| k.clone());
             match oldest {
                 Some(k) => {
-                    if let Some(e) = inner.map.remove(&k) {
-                        inner.bytes = inner.bytes.saturating_sub(e.data.as_ref().map(|d| d.len()).unwrap_or(0));
+                    if let Some(cf) = sh.map.remove(&k) {
+                        sh.bytes = sh.bytes.saturating_sub(cf.entry.data.as_ref().map(|d| d.len()).unwrap_or(0));
                     }
                 }
                 None => break,
@@ -1342,9 +1361,26 @@ impl OpenFileCache {
         }
     }
 
+    /// 写操作（WebDAV PUT/DELETE/MOVE/COPY/MKCOL）后清空：避免命中已删除/已改名的旧条目
+    pub fn clear(&self) {
+        for sh in &self.shards {
+            let mut g = sh.lock().unwrap();
+            g.map.clear();
+            g.seen.clear();
+            g.bytes = 0;
+        }
+    }
+
     pub fn stats(&self) -> serde_json::Value {
-        let inner = self.inner.lock().unwrap();
-        serde_json::json!({ "entries": inner.map.len(), "bytes": inner.bytes, "hits": inner.hits, "misses": inner.misses })
+        let (mut entries, mut bytes, mut hits, mut misses) = (0usize, 0usize, 0u64, 0u64);
+        for sh in &self.shards {
+            let g = sh.lock().unwrap();
+            entries += g.map.len();
+            bytes += g.bytes;
+            hits += g.hits;
+            misses += g.misses;
+        }
+        serde_json::json!({ "entries": entries, "bytes": bytes, "hits": hits, "misses": misses })
     }
 }
 
@@ -1439,7 +1475,7 @@ impl Runtime {
                     named.insert(nm.clone(), li);
                 }
                 let lscope = resolve_scope(&cfg, s, Some(loc), base_dir);
-                locations.push(LocationRt { scope: lscope, kind, cfg: loc.clone(), internal: loc.internal });
+                locations.push(LocationRt { scope: Arc::new(lscope), kind, cfg: loc.clone(), internal: loc.internal });
             }
             let _ = idx;
             vhosts.push(Arc::new(VhostRt {
@@ -1447,7 +1483,7 @@ impl Runtime {
                 listen,
                 hosts,
                 default: s.default,
-                scope,
+                scope: Arc::new(scope),
                 server_rewrites: s.r#rewrite.clone().unwrap_or_default(),
                 server_ifs: s.ifs.clone().unwrap_or_default(),
                 server_sets: s.set.clone().unwrap_or_default(),

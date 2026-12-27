@@ -7,13 +7,12 @@ use crate::router::Rctx;
 use crate::state::{FileCacheEntry, ScopeRt};
 use crate::util;
 use bytes::Bytes;
-use futures_util::StreamExt;
 use http::header;
 use http::{Method, StatusCode};
-use http_body_util::{BodyExt, StreamBody};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const FULL_READ_LIMIT: u64 = 16 * 1024 * 1024;
 
@@ -57,6 +56,8 @@ struct FileInfo {
     bytes: Option<Bytes>,
     size: u64,
     mtime: SystemTime,
+    etag: Option<Arc<str>>,
+    last_modified: Option<Arc<str>>,
 }
 
 fn mtime_secs(t: SystemTime) -> u64 {
@@ -157,72 +158,58 @@ fn need_full_read(ctx: &Rctx, scope: &ScopeRt, size: u64, has_range: bool, ct: &
     size <= 256 * 1024
 }
 
-/// 取文件/目录信息；open_file_cache 生效时元数据和小文件内容都走缓存
-fn load_file(ctx: &Rctx, scope: &ScopeRt, fs: &Path, need_data: bool, ct: &str) -> Option<FileInfo> {
+/// 取文件/目录信息；open_file_cache 生效时元数据和小文件内容都走缓存。
+/// `key` 是词法路径（缓存键），`canon` 是校验后的规范路径（实际读盘用）。
+fn load_file(ctx: &Rctx, scope: &ScopeRt, key: &Path, canon: &Path, need_data: bool, pre: Option<Arc<FileCacheEntry>>) -> Option<FileInfo> {
+    if let Some(e) = pre {
+        return file_info_from_entry(canon, scope, e, need_data);
+    }
     if scope.open_file_cache {
-        if let Some(e) = ctx.rt.files.get(fs) {
-            if e.is_dir {
-                return Some(FileInfo { bytes: None, size: 0, mtime: e.mtime });
-            }
-            if let Some(d) = e.data {
-                return Some(FileInfo { bytes: Some(d), size: e.size, mtime: e.mtime });
-            }
-            // 缓存里只有元数据：需要内容就补读（不覆盖缓存，下次仍可命中元数据）
-            let bytes = if need_data {
-                read_file_bytes(fs, e.size, scope.directio, false, 0, e.size as usize).ok().map(Bytes::from)
-            } else {
-                None
-            };
-            return Some(FileInfo { bytes, size: e.size, mtime: e.mtime });
+        if let Some(e) = ctx.rt.files.get(key) {
+            return file_info_from_entry(canon, scope, e, need_data);
         }
     }
-    let md = std::fs::metadata(fs).ok()?;
+    let md = std::fs::metadata(canon).ok()?;
     let mtime = md.modified().unwrap_or(UNIX_EPOCH);
     if md.is_dir() {
         if scope.open_file_cache {
             ctx.rt.files.put(
-                fs.to_path_buf(),
+                key.to_path_buf(),
                 FileCacheEntry {
+                    path: canon.to_path_buf(),
                     mtime,
                     size: 0,
                     data: None,
-                    content_type: String::new(),
-                    etag: String::new(),
-                    last_modified: util::http_date(mtime),
-                    last_used: Instant::now(),
-                    expires_at: Instant::now() + Duration::from_secs(ctx.rt.files.valid_secs),
-                    uses: 1,
+                    etag: Arc::from(""),
+                    last_modified: Arc::from(util::http_date(mtime)),
                     is_dir: true,
                 },
                 false,
             );
         }
-        return Some(FileInfo { bytes: None, size: 0, mtime });
+        return Some(FileInfo { bytes: None, size: 0, mtime, etag: None, last_modified: None });
     }
     if !md.is_file() {
         return None;
     }
     let size = md.len();
-    let etag = make_etag(mtime, size);
-    let last_modified = util::http_date(mtime);
+    let etag: Arc<str> = Arc::from(make_etag(mtime, size));
+    let last_modified: Arc<str> = Arc::from(util::http_date(mtime));
     let mut bytes = None;
     if need_data && size <= FULL_READ_LIMIT {
-        let data = read_file_bytes(fs, size, scope.directio, false, 0, size as usize).ok();
+        let data = read_file_bytes(canon, size, scope.directio, false, 0, size as usize).ok();
         if let Some(d) = data {
             let b = Bytes::from(d);
             if scope.open_file_cache && b.len() <= ctx.rt.files.max_file_bytes {
                 ctx.rt.files.put(
-                    fs.to_path_buf(),
+                    key.to_path_buf(),
                     FileCacheEntry {
+                        path: canon.to_path_buf(),
                         mtime,
                         size,
                         data: Some(b.clone()),
-                        content_type: ct.to_string(),
                         etag: etag.clone(),
                         last_modified: last_modified.clone(),
-                        last_used: Instant::now(),
-                        expires_at: Instant::now() + Duration::from_secs(ctx.rt.files.valid_secs),
-                        uses: 1,
                         is_dir: false,
                     },
                     true,
@@ -232,83 +219,79 @@ fn load_file(ctx: &Rctx, scope: &ScopeRt, fs: &Path, need_data: bool, ct: &str) 
         }
     } else if scope.open_file_cache {
         ctx.rt.files.put(
-            fs.to_path_buf(),
+            key.to_path_buf(),
             FileCacheEntry {
+                path: canon.to_path_buf(),
                 mtime,
                 size,
                 data: None,
-                content_type: ct.to_string(),
-                etag,
-                last_modified,
-                last_used: Instant::now(),
-                expires_at: Instant::now() + Duration::from_secs(ctx.rt.files.valid_secs),
-                uses: 1,
+                etag: etag.clone(),
+                last_modified: last_modified.clone(),
                 is_dir: false,
             },
             false,
         );
     }
-    Some(FileInfo { bytes, size, mtime })
+    Some(FileInfo { bytes, size, mtime, etag: Some(etag), last_modified: Some(last_modified) })
+}
+
+fn file_info_from_entry(canon: &Path, scope: &ScopeRt, e: Arc<FileCacheEntry>, need_data: bool) -> Option<FileInfo> {
+    if e.is_dir {
+        return Some(FileInfo { bytes: None, size: 0, mtime: e.mtime, etag: None, last_modified: None });
+    }
+    let bytes = if need_data {
+        match &e.data {
+            Some(d) => Some(d.clone()),
+            None => read_file_bytes(canon, e.size, scope.directio, false, 0, e.size as usize).ok().map(Bytes::from),
+        }
+    } else {
+        None
+    };
+    Some(FileInfo { bytes, size: e.size, mtime: e.mtime, etag: Some(e.etag.clone()), last_modified: Some(e.last_modified.clone()) })
 }
 
 fn file_stream(path: &Path, offset: u64, len: u64) -> RespBody {
     let path = path.to_path_buf();
-    let stream = futures_util::stream::unfold((Some((path, offset, len)), 0u8), |(state, phase)| async move {
-        let _ = phase;
-        match state {
-            None => None,
-            Some((p, off, remaining)) => {
-                if remaining == 0 {
-                    return Some((Ok::<_, std::io::Error>(http_body::Frame::data(Bytes::new())), (None, 1)));
+    let st = futures_util::stream::unfold(Some((path, offset, len)), |state| async move {
+        let (p, off, remaining) = state?;
+        if remaining == 0 {
+            return None;
+        }
+        let os = p.clone();
+        let chunk = (remaining.min(64 * 1024)) as usize;
+        let res = tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<u8>, u64)> {
+            let mut f = std::fs::File::open(&os)?;
+            if off > 0 {
+                f.seek(SeekFrom::Start(off))?;
+            }
+            let mut buf = vec![0u8; chunk];
+            let mut filled = 0;
+            while filled < chunk {
+                let n = f.read(&mut buf[filled..])?;
+                if n == 0 {
+                    break;
                 }
-                let os = p.clone();
-                let chunk = (remaining.min(64 * 1024)) as usize;
-                let res = tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<u8>, u64)> {
-                    let mut f = std::fs::File::open(&os)?;
-                    if off > 0 {
-                        f.seek(SeekFrom::Start(off))?;
-                    }
-                    let mut buf = vec![0u8; chunk];
-                    let mut filled = 0;
-                    while filled < chunk {
-                        let n = f.read(&mut buf[filled..])?;
-                        if n == 0 {
-                            break;
-                        }
-                        filled += n;
-                    }
-                    buf.truncate(filled);
-                    Ok((buf, filled as u64))
-                })
-                .await;
-                match res {
-                    Ok(Ok((buf, n))) => {
-                        if n == 0 {
-                            Some((Ok(http_body::Frame::data(Bytes::new())), (None, 1)))
-                        } else {
-                            let rem = remaining.saturating_sub(n);
-                            let next = if rem == 0 { None } else { Some((p, off + n, rem)) };
-                            Some((Ok(http_body::Frame::data(Bytes::from(buf))), (next, 1)))
-                        }
-                    }
-                    Ok(Err(e)) => Some((Err(e), (None, 1))),
-                    Err(e) => Some((Err(std::io::Error::other(e.to_string())), (None, 1))),
+                filled += n;
+            }
+            buf.truncate(filled);
+            Ok((buf, filled as u64))
+        })
+        .await;
+        match res {
+            Ok(Ok((buf, n))) => {
+                if n == 0 {
+                    Some((Err(Box::new(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "文件提前结束")) as BoxError), None))
+                } else {
+                    let rem = remaining.saturating_sub(n);
+                    let next = if rem == 0 { None } else { Some((p, off + n, rem)) };
+                    Some((Ok(BodyFrame::Data(Bytes::from(buf))), next))
                 }
             }
+            Ok(Err(e)) => Some((Err(Box::new(e) as BoxError), None)),
+            Err(e) => Some((Err(Box::new(std::io::Error::other(e.to_string())) as BoxError), None)),
         }
     });
-    // 丢掉空帧，直接映射成 StreamBody
-    let stream = stream.filter_map(|item| async move {
-        match item {
-            Ok(frame) => match frame.into_data() {
-                Ok(d) if d.is_empty() => None,
-                Ok(d) => Some(Ok(http_body::Frame::data(d))),
-                Err(_) => None,
-            },
-            Err(e) => Some(Err(Box::new(e) as BoxError)),
-        }
-    });
-    BodyExt::boxed(StreamBody::new(stream))
+    frame_stream(st)
 }
 
 fn redirect_slash(ctx: &Rctx) -> OutResp {
@@ -321,32 +304,51 @@ pub async fn serve_static(ctx: &mut Rctx, scope: &ScopeRt) -> OutResp {
     let Some((base, fs_path)) = fs_path_for(ctx, scope) else {
         return OutResp::error(StatusCode::NOT_FOUND);
     };
-    let md = match std::fs::metadata(&fs_path) {
-        Ok(m) => m,
-        Err(_) => return OutResp::error(StatusCode::NOT_FOUND),
+    let pre = if scope.open_file_cache { ctx.rt.files.get(&fs_path) } else { None };
+    let is_dir = match &pre {
+        Some(e) => e.is_dir,
+        None => match std::fs::metadata(&fs_path) {
+            Ok(m) => m.is_dir(),
+            Err(_) => return OutResp::error(StatusCode::NOT_FOUND),
+        },
     };
     let target: PathBuf;
+    let mut cache_key: PathBuf = fs_path.clone();
+    let mut pre_target: Option<Arc<FileCacheEntry>> = None;
     let mut mime_from = ctx.uri_path.clone();
 
-    if md.is_dir() {
+    if is_dir {
         if !ctx.uri_path.ends_with('/') && !ctx.uri_path.is_empty() {
             return redirect_slash(ctx);
         }
-        // index
-        let mut found_index = None;
+        // index：缓存里先找，没有再落盘 stat
+        let mut found_index: Option<(PathBuf, String, Option<Arc<FileCacheEntry>>)> = None;
         for name in &scope.index {
             let cand = fs_path.join(name);
-            if cand.is_file() {
-                found_index = Some((cand, name.clone()));
+            let cpre = if scope.open_file_cache { ctx.rt.files.get(&cand).filter(|e| !e.is_dir) } else { None };
+            if let Some(e) = cpre {
+                found_index = Some((cand, name.clone(), Some(e)));
                 break;
+            }
+            if let Ok(m) = std::fs::metadata(&cand) {
+                if m.is_file() {
+                    found_index = Some((cand, name.clone(), None));
+                    break;
+                }
             }
         }
         match found_index {
-            Some((cand, name)) => {
-                if let Some(c) = safe_existing(&base, &cand) {
-                    target = c;
-                } else {
-                    return OutResp::error(StatusCode::FORBIDDEN);
+            Some((cand, name, cpre)) => {
+                cache_key = cand;
+                match cpre {
+                    Some(e) => {
+                        target = e.path.clone();
+                        pre_target = Some(e);
+                    }
+                    None => match safe_existing(&base, &cache_key) {
+                        Some(c) => target = c,
+                        None => return OutResp::error(StatusCode::FORBIDDEN),
+                    },
                 }
                 mime_from = format!("/{name}");
             }
@@ -357,6 +359,9 @@ pub async fn serve_static(ctx: &mut Rctx, scope: &ScopeRt) -> OutResp {
                 return OutResp::error(StatusCode::FORBIDDEN);
             }
         }
+    } else if let Some(e) = pre {
+        target = e.path.clone();
+        pre_target = Some(e);
     } else if let Some(c) = safe_existing(&base, &fs_path) {
         target = c;
     } else {
@@ -366,10 +371,10 @@ pub async fn serve_static(ctx: &mut Rctx, scope: &ScopeRt) -> OutResp {
     let ct = util::mime_for_path(&mime_from);
 
     // gzip_static：预压缩文件优先于动态压缩（需要存在原文件）
-    let accept_enc = ctx.headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let gz_static = scope.gzip_static.as_str();
     let has_range = ctx.headers.contains_key(header::RANGE);
     if gz_static != "off" && !has_range && (ctx.method == Method::GET || ctx.method == Method::HEAD) {
+        let accept_enc = ctx.headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let mut try_files: Vec<(PathBuf, &'static str)> = Vec::new();
         let p = target.to_string_lossy().to_string();
         if gz_static == "always" {
@@ -412,16 +417,30 @@ pub async fn serve_static(ctx: &mut Rctx, scope: &ScopeRt) -> OutResp {
         }
     }
 
-    let need_data = need_full_read(ctx, scope, md.len(), has_range, ct);
-    let Some(info) = load_file(ctx, scope, &target, need_data, ct) else {
+    let size_now = match &pre_target {
+        Some(e) => e.size,
+        None => match std::fs::metadata(&target) {
+            Ok(m) => m.len(),
+            Err(_) => return OutResp::error(StatusCode::NOT_FOUND),
+        },
+    };
+    let need_data = need_full_read(ctx, scope, size_now, has_range, ct);
+    let Some(info) = load_file(ctx, scope, &cache_key, &target, need_data, pre_target) else {
         return OutResp::error(StatusCode::NOT_FOUND);
     };
     let size = info.size;
-    let etag = make_etag(info.mtime, size);
+    let etag: Arc<str> = match &info.etag {
+        Some(e) => e.clone(),
+        None => Arc::from(make_etag(info.mtime, size)),
+    };
+    let last_modified: Arc<str> = match &info.last_modified {
+        Some(l) => l.clone(),
+        None => Arc::from(util::http_date(info.mtime)),
+    };
 
     let mut resp = OutResp::empty(StatusCode::OK);
     resp.set_header("Content-Type", ct);
-    resp.set_header("Last-Modified", &util::http_date(info.mtime));
+    resp.set_header("Last-Modified", &last_modified);
     if scope.etag {
         resp.set_header("ETag", &etag);
     }
@@ -430,7 +449,7 @@ pub async fn serve_static(ctx: &mut Rctx, scope: &ScopeRt) -> OutResp {
     // 条件请求：If-None-Match > If-Modified-Since
     let inm = ctx.headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
     if let Some(inm) = inm {
-        let matched = inm.trim() == "*" || inm.split(',').any(|t| t.trim().trim_start_matches("W/") == etag);
+        let matched = inm.trim() == "*" || inm.split(',').any(|t| t.trim().trim_start_matches("W/") == &*etag);
         if matched && (ctx.method == Method::GET || ctx.method == Method::HEAD) {
             resp.status = StatusCode::NOT_MODIFIED;
             resp.headers.remove(header::CONTENT_TYPE);
@@ -458,7 +477,7 @@ pub async fn serve_static(ctx: &mut Rctx, scope: &ScopeRt) -> OutResp {
                 let ir = ir.trim();
                 let etag_ok = ir.starts_with('"') || ir.starts_with("W/");
                 if etag_ok {
-                    apply_range = ir.trim_start_matches("W/") == etag;
+                    apply_range = ir.trim_start_matches("W/") == &*etag;
                 } else if let Ok(t) = httpdate::parse_http_date(ir) {
                     apply_range = mtime_secs(info.mtime) <= mtime_secs(t);
                 } else {
@@ -972,6 +991,9 @@ pub async fn handle_dav(ctx: &mut Rctx, scope: &ScopeRt) -> OutResp {
         r.set_header("DAV", "1,2");
         r.set_header("Allow", &allow.join(", "));
         return r;
+    }
+    if matches!(method.as_str(), "PUT" | "DELETE" | "MKCOL" | "MOVE" | "COPY") {
+        ctx.rt.files.clear();
     }
     let Some((base, fs_path)) = dav_fs_path(ctx, scope) else {
         return OutResp::error(StatusCode::NOT_FOUND);

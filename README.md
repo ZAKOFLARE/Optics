@@ -35,7 +35,8 @@ cargo build --release --target x86_64-unknown-linux-musl   # 静态单文件，�
 cargo check --target x86_64-pc-windows-gnu    # Windows 目标通过（reuseport 自动退回单监听）
 ```
 
-依赖全部来自 crates.io（国内可用 rsproxy 镜像）：tokio / hyper / rustls(aws-lc-rs) / quinn / h3 / image / zstd / brotli / flate2 / regex / toml / clap …
+依赖全部来自 crates.io（国内可用 rsproxy 镜像）：tokio / h2 / rustls(aws-lc-rs) / quinn / h3 / image / zstd / brotli / flate2 / regex / toml / clap …
+HTTP/1.x 服务端（`src/h1.rs`）与上游客户端（`src/hclient.rs`）均为自研，**不再依赖 hyper / hyper-util / http-body / tower-service**；HTTP/2 直接用 `h2`，HTTP/3 用 `h3` + `quinn`。
 
 ## 运行
 
@@ -65,7 +66,7 @@ cargo check --target x86_64-pc-windows-gnu    # Windows 目标通过（reuseport
 ### 1. 静态文件 / Web 服务
 | 能力 | 状态 | Optics 配置 / 说明 |
 | --- | --- | --- |
-| sendfile | 🟡 | 大文件走流式 body（hyper 抽象下没有裸 `sendfile(2)` 系统调用），小文件走内存直出；**不提供无效的 `sendfile` 开关** |
+| sendfile | 🟡 | 小文件（open_file_cache 命中）单次 write_all 直出；大文件 64 KiB 分块流式读；**暂未接 `sendfile(2)`，也不提供无效的 `sendfile` 开关** |
 | AIO | ✅ | 文件读/流式发送走阻塞线程池（tokio `spawn_blocking`），不阻塞 reactor；流式读由后台任务分块完成 |
 | directio | ✅ | `directio = <阈值字节>`：文件 ≥ 阈值时尝试 Linux `O_DIRECT` 4096 对齐 `pread`，失败自动回退普通读 |
 | open_file_cache | ✅ | `[open_file_cache]`：元数据 + 小文件内容 LRU，`valid_secs` / `inactive_secs` 失效、`min_uses` 最小使用次数；`Control /status` 可见 hits/misses/entries/bytes |
@@ -81,9 +82,9 @@ cargo check --target x86_64-pc-windows-gnu    # Windows 目标通过（reuseport
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
 | proxy_pass | ✅ | 命名 upstream、`http://host:port[/base]`、`https://…`、`host:port` 简写；带 URI 时按 location 前缀替换（等价 nginx 语义）；支持 `$var` 展开 |
-| HTTP/1.0 / 1.1 / 2 上游 | ✅ | `proxy_http_version = "1.0" | "1.1" | "2"`；1.1 使用 hyper 连接池；1.0 手工序列化请求并按 EOF/chunked 解析；2 = h2c（明文）或 TLS ALPN h2 |
+| HTTP/1.0 / 1.1 / 2 上游 | ✅ | `proxy_http_version = "1.0" | "1.1" | "2"`；1.1 使用自研 keep-alive 连接池；1.0 手工序列化请求并按 EOF/chunked 解析；2 = h2c（明文）或 TLS ALPN h2（h2 crate） |
 | proxy_ssl_* | ✅ | `proxy_ssl`、`proxy_ssl_verify`、`proxy_ssl_name`（SNI）、`proxy_ssl_server_name`、`proxy_ssl_ca_file`（自签/私有 CA）；默认不校验证书（同 nginx），开启后按 webpki + 指定 CA 校验 |
-| keepalive 连接池 | ✅ | `[upstreams.X] keepalive = N` + `keepalive_timeout_secs`（按上游池化，hyper-util legacy Client） |
+| keepalive 连接池 | ✅ | `[upstreams.X] keepalive = N` + `keepalive_timeout_secs`（自研 HTTP/1.1 池，按 上游地址+SNI+CA 分池；陈旧连接自动重拨） |
 | 缓存（proxy_cache） | ✅ | `proxy_cache` / `proxy_cache_key` / `proxy_cache_valid`（`"200 302 10m"`/`"any 1m"`）/ `proxy_cache_methods` / `proxy_cache_lock` + `lock_timeout` / `proxy_ignore_cache_control` / `proxy_ignore_headers`；默认尊重 `Cache-Control: no-store/private/no-cache/max-age=0`、`Set-Cookie`、`Content-Encoding`、非 `Accept-Encoding` 的 `Vary`、带 `Authorization`/`Cookie` 的请求；命中带 `Age` 头；`X-Proxy-Cache: HIT/MISS/BYPASS` |
 | 缓存清除 | ✅ | `PURGE` 方法清单条；URI 以 `*` 结尾做前缀通配清除（无需第三方模块） |
 | slice 切片 | ✅ | `slice = <字节>` + `proxy_cache`：按固定分片 Range 回源并缓存，`206` 单段/多段拼装，无 Range 时拼完整 200 |
@@ -374,8 +375,28 @@ OPTICS_BIN=target/release/optics PROBE_BIN=tools/probe/target/debug/probe python
 
 **边界与原因（不藏）**
 - 极限高并发下 Optics 并不完美：c ≥ 32000 时每个连接缓冲让内存涨到 0.6–1.8 GB（高于 nginx 的 0.35–0.67 GB），plain c=64000 掉到 0.1k req/s；gzip 小资源档 c=32000 也有 read/timeout；TLS 的 8 核成绩受 wrk 客户端 8 核封顶（~15k/s）限制。
-- 吞吐吃亏主因：hyper body 抽象下无法 `sendfile(2)` 零拷贝（读入用户态再拷贝/组帧），且每请求经过 hyper 解析 + HeaderMap 克隆 + 路由链，固定开销比 nginx 的 C 状态机大；多核扩展掉速的具体来源（`open_file_cache` 全局 `Mutex` 争用 / runtime 调度 / 堆分配）尚未做 perf 验证，不写死结论。
+- 0.1.0 吞吐吃亏主因：hyper 解析/body 抽象 + 每请求 HeaderMap/ScopeRt 深拷贝 + `open_file_cache` 全局 Mutex + 静态路径每请求 metadata/canonicalize 系统调用（已在 0.1.1 修复，见下方「0.1.1 热路径优化」）。
 - TLS 反超来自 aws-lc-rs 更快的握手实现与会话缓存/票据；"稳定性更好"与 Rust 内存安全、无 GC、低常驻内存一致，但基准只能证明"这轮没出错、没被 OOM 杀"，无法单独量化语言安全的贡献。
+
+### 0.1.1 热路径优化（2026-12-27）
+
+针对上面的根因做了热路径重构：
+
+- **踹掉 hyper**：HTTP/1.x 服务端（`src/h1.rs`，支持 keep-alive、Content-Length/chunked 请求体流、Expect: 100-continue、chunked/流式响应、101 升级交接）与上游客户端（`src/hclient.rs`，HTTP/1.1 连接池 + HTTP/1.0 + h2 crate 的 h2c/h2/gRPC + 流式响应/请求体）全部自研；HTTP/2 服务端也直接用 `h2` crate。`Cargo.toml` / `Cargo.lock` 中已无 hyper、hyper-util、http-body、http-body-util、tower-service。
+- **静态热路径零系统调用**：`open_file_cache` 改为 64 分片 + `Arc` 条目（命中不再克隆字符串/Bytes）；静态服务先查缓存，命中后不再每请求 `metadata` / `canonicalize`（缓存条目保存规范路径；DAV 写操作后清缓存）。
+- **少拷贝/少分配**：`VhostRt`/`LocationRt` 的 `ScopeRt` 改 `Arc`（不再每请求深拷贝几十个字段）；`handle_http` 拆包 `Parts` 复用 HeaderMap/Uri；访问日志关闭时不构造 `VarCtx`；无 `add_header`/过滤器时跳过 `VarCtx`；缓存条目复用 `ETag`/`Last-Modified`（`Arc<str>`）；vhost 匹配不再每请求 `to_ascii_lowercase()` 分配。
+- **响应写出**：自研 h1 把响应头 + 小 body 合并成一次 `write_all`（≤64 KiB）；缓存 Date 每线程每秒格式化一次；chunked 流式按帧写出。
+
+**同机 loopback 微基准（不是上面的双机 ECS 环境，只看相对变化）**：8 核服务端（taskset 0-7）+ 8 核 wrk（taskset 8-15），165 B 静态文件 keep-alive，`wrk -t8 -d6s -c100`，3 轮交替：
+
+| 版本 | plain req/s | 2 / 4 / 8 worker 扩展 |
+| --- | ---: | --- |
+| 0.1.0 release（hyper） | 81.8k–82.9k | 20.0k / 42.6k / 83.5k |
+| 0.1.1（自研栈 + 上述优化） | **222.4k–225.7k（约 2.7x）** | **51.8k / 108.7k / 231.4k（4.47x）** |
+
+- 新栈单核效率 25.9k → 28.9k req/s/core 随核数略升（旧的掉速基本消失）。
+- gzip（132 KB 语料逐请求 level 5）：2.43k → 2.50k req/s（+3%，瓶颈在压缩本身）。
+- 双机 ECS 上的 nginx 对照尚未用 0.1.1 重跑，上面 nginx 对比表仍为 0.1.0 基线；发新 tag 后可重测。
 
 ---
 
@@ -383,7 +404,7 @@ OPTICS_BIN=target/release/optics PROBE_BIN=tools/probe/target/debug/probe python
 
 1. **正则引擎**：Rust `regex` 而非 PCRE2 —— RE2 语法，无环视/反向引用/递归；`rewrite` 内的 `$1..$9`、命名无关的捕获替换正常。
 2. **TLS 栈**：rustls（aws-lc-rs）而非 OpenSSL —— 换来了后量子混合 KEM 与内存安全；代价是没有 OCSP stapling、没有 `ssl_conf_command` 原始透传、不做 TLS 0-RTT（重放风险）。
-3. **sendfile**：hyper 的 body 抽象无法直接 `sendfile(2)`，大文件用分块流式读取（64 KiB/块、阻塞线程池 + 后台任务）；`directio` 真实走 `O_DIRECT`（失败回退普通读）；不提供无效的 `sendfile` 开关。
+3. **sendfile**：暂未接 `sendfile(2)`：小文件缓存命中后一次 `write_all` 直出，大文件分块流式读取（64 KiB/块、阻塞线程池 + 后台任务）；自研 h1 之后已不受 body 抽象限制，后续可按需接零拷贝。`directio` 真实走 `O_DIRECT`（失败回退普通读）；不提供无效的 `sendfile` 开关。
 4. **缓存是内存态**：无磁盘缓存目录，重启即空；单机多进程不在范围内。
 5. **uWSGI 响应格式**按「2 字节头块长度 + uWSGI 键值对 + body」实现，已与内置 mock 对齐；接真实 uWSGI 应用前建议用 `uwsgi_pass` 先冒烟一次。
 6. **http2/h2c 长连接**：gRPC 上游每次请求手工建一条 h2 连接（流式双向可用，未做 h2 连接池）；h1 上游有 keepalive 连接池。

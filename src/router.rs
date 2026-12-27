@@ -12,8 +12,8 @@ use crate::util;
 use crate::vars::{self, VarCtx};
 use bytes::{Bytes, BytesMut};
 use http::header::{HeaderName, HeaderValue, HOST};
-use http::{HeaderMap, Method, Request, Response, StatusCode, Version};
-use http_body_util::{BodyExt, StreamBody};
+use futures_util::StreamExt;
+use http::{HeaderMap, Method, StatusCode, Version};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -58,7 +58,7 @@ pub struct Rctx {
     pub http_host: String,
     pub port: u16,
     pub vhost: Arc<VhostRt>,
-    pub scope: ScopeRt,
+    pub scope: Arc<ScopeRt>,
     pub vars: HashMap<String, String>,
     pub captures: Vec<String>,
     pub body: Option<RespBody>,
@@ -81,7 +81,7 @@ pub struct Rctx {
     pub remote_user: String,
     pub is_subrequest: bool,
     pub mirror_done: bool,
-    pub on_upgrade: Option<hyper::upgrade::OnUpgrade>,
+    pub on_upgrade: Option<crate::h1::UpgradeHandle>,
     pub json_done: bool,
 }
 
@@ -150,20 +150,16 @@ impl Rctx {
             return Ok(Bytes::new());
         };
         let mut buf = BytesMut::new();
-        loop {
-            match body.frame().await {
-                None => break,
-                Some(Ok(frame)) => {
-                    if let Some(d) = frame.data_ref() {
-                        if buf.len() as u64 + d.len() as u64 > limit {
-                            return Err(OutResp::error(StatusCode::PAYLOAD_TOO_LARGE));
-                        }
-                        buf.extend_from_slice(d);
+        while let Some(item) = body.next().await {
+            match item {
+                Ok(BodyFrame::Data(d)) => {
+                    if buf.len() as u64 + d.len() as u64 > limit {
+                        return Err(OutResp::error(StatusCode::PAYLOAD_TOO_LARGE));
                     }
+                    buf.extend_from_slice(&d);
                 }
-                Some(Err(_)) => {
-                    return Err(OutResp::error(StatusCode::BAD_REQUEST));
-                }
+                Ok(BodyFrame::Trailers(_)) => {}
+                Err(_) => return Err(OutResp::error(StatusCode::BAD_REQUEST)),
             }
         }
         let b = buf.freeze();
@@ -349,24 +345,14 @@ fn apply_ifs(ifs: &[IfBlock], ctx: &mut Rctx) -> Phase {
 // 入口
 // ---------------------------------------------------------------------------
 
-pub async fn handle_request(app: Arc<App>, rt: Arc<Runtime>, conn: ConnInfo, req: Request<hyper::body::Incoming>) -> Response<RespBody> {
-    let (parts, body) = req.into_parts();
-    let body: RespBody = body.map_err(|e| Box::new(e) as BoxError).boxed();
-    let out = handle_http(app, rt, conn, parts, body).await;
-    out.into_response()
-}
-
-pub async fn handle_http(app: Arc<App>, rt: Arc<Runtime>, conn: ConnInfo, mut parts: http::request::Parts, body: RespBody) -> OutResp {
+pub async fn handle_http(app: Arc<App>, rt: Arc<Runtime>, conn: ConnInfo, parts: http::request::Parts, body: RespBody) -> OutResp {
     let stats = app.stats.clone();
     stats.on_request_start();
     conn.conn_requests.fetch_add(1, Ordering::Relaxed);
 
-    // 方法 / URI 解析
-    let method = parts.method.clone();
-    let version = parts.version;
-    let on_upgrade = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
-    let headers = parts.headers.clone();
-    let raw_uri = parts.uri.clone();
+    // 方法 / URI 解析：直接拆包，避免 HeaderMap / Uri 深拷贝
+    let http::request::Parts { method, uri: raw_uri, version, headers, mut extensions, .. } = parts;
+    let on_upgrade = extensions.remove::<crate::h1::UpgradeHandle>();
     let (raw_path, args) = match raw_uri.path_and_query() {
         Some(pq) => {
             let s = pq.as_str();
@@ -491,20 +477,22 @@ pub async fn handle_http(app: Arc<App>, rt: Arc<Runtime>, conn: ConnInfo, mut pa
 fn log_result(ctx: &Rctx, resp: &OutResp, body_bytes_sent: u64) {
     let stats = &ctx.stats;
     let status = resp.status.as_u16();
-    let mut vctx = ctx.var_ctx();
-    vctx.status = status;
-    vctx.body_bytes_sent = body_bytes_sent;
-    vctx.bytes_sent = body_bytes_sent;
-    vctx.sent_headers = resp.headers.iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())).collect();
-    vctx.content_type = resp.headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    vctx.content_length = resp.headers.get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    vctx.request_time_ms = ctx.start.elapsed().as_secs_f64() * 1000.0;
-
     let g = &ctx.rt.cfg.server;
     let loc_target = if ctx.scope.access_log != g.access_log { Some(ctx.scope.access_log.as_str()) } else { None };
     let loc_fmt = if ctx.scope.access_log_format != g.access_log_format { Some(ctx.scope.access_log_format.as_str()) } else { None };
     let loc_if = if ctx.scope.access_log_if != g.access_log_if { Some(ctx.scope.access_log_if.as_str()) } else { None };
-    ctx.rt.log.access(&vctx, loc_target, loc_fmt, loc_if);
+    // 访问日志关闭时不再构造 VarCtx（headers 克隆 + 十几个 String）
+    if ctx.rt.log.enabled_for(loc_target) {
+        let mut vctx = ctx.var_ctx();
+        vctx.status = status;
+        vctx.body_bytes_sent = body_bytes_sent;
+        vctx.bytes_sent = body_bytes_sent;
+        vctx.sent_headers = resp.headers.iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())).collect();
+        vctx.content_type = resp.headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        vctx.content_length = resp.headers.get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        vctx.request_time_ms = ctx.start.elapsed().as_secs_f64() * 1000.0;
+        ctx.rt.log.access(&vctx, loc_target, loc_fmt, loc_if);
+    }
     stats.on_request_end(status);
     stats.add_out(body_bytes_sent);
 }
@@ -568,11 +556,15 @@ async fn execute_inner(mut ctx: Rctx) -> OutResp {
             }
             None => (None, vhost.scope.clone(), false),
         };
-        // 应用 if 覆盖的 root
-        let mut scope = loc_scope;
-        if let Some(r) = &ctx.root_override {
-            scope.root = Some(r.clone());
-        }
+        // 应用 if 覆盖的 root（只有 rewrite 改 root 时才深拷贝一份 Scope）
+        let scope = match &ctx.root_override {
+            Some(r) => {
+                let mut s = (*loc_scope).clone();
+                s.root = Some(r.clone());
+                Arc::new(s)
+            }
+            None => loc_scope,
+        };
         ctx.scope = scope.clone();
         ctx.loc_prefix = match loc_opt {
             Some(l) => match &l.kind {
@@ -1081,16 +1073,15 @@ fn build_sub_ctx(parent: &Rctx, uri: &str, method: Method, headers: HeaderMap, b
     }
 }
 
-pub async fn run_subrequest(parent: &Rctx, uri: &str, method: Method, headers: HeaderMap, body: Option<Bytes>) -> OutResp {
+pub fn run_subrequest(parent: &Rctx, uri: &str, method: Method, headers: HeaderMap, body: Option<Bytes>) -> std::pin::Pin<Box<dyn std::future::Future<Output = OutResp> + Send + 'static>> {
     if parent.internal_depth >= 8 {
-        return OutResp::error(StatusCode::INTERNAL_SERVER_ERROR);
+        return Box::pin(async { OutResp::error(StatusCode::INTERNAL_SERVER_ERROR) });
     }
     let sub = build_sub_ctx(parent, uri, method, headers, body);
     // 记一次内部子请求计数（不计入请求统计的 end 以免影响 reading）
     let stats = sub.stats.clone();
     stats.requests.fetch_add(1, Ordering::Relaxed);
-    let out = execute_no_stats(sub).await;
-    out
+    Box::pin(async move { execute_no_stats(sub).await })
 }
 
 /// 子请求复用 execute，但跳过访问日志（execute 里只在 finalize 写日志；子请求用 is_subrequest 判断）
@@ -1128,27 +1119,40 @@ async fn finalize(ctx: &mut Rctx, resp: &mut OutResp) {
         }
     }
 
-    // 2) add_header（响应阶段）
-    let mut vctx = ctx.var_ctx();
-    vctx.status = status;
-    for h in &scope.add_headers {
-        if !h.phase.is_empty() && !h.phase.eq_ignore_ascii_case("response") {
-            continue;
-        }
-        if status >= 400 && !h.always {
-            continue;
-        }
-        let value = vars::expand(&h.value, &vctx);
-        if h.name.eq_ignore_ascii_case("server") {
-            continue; // Server 头由上面的 server_header 独占
-        }
-        if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(h.name.as_bytes()), HeaderValue::from_str(&value)) {
-            resp.headers.append(n, v);
+    // 2) add_header（响应阶段）/ 3) 响应体过滤器：只有真用到才构造 VarCtx
+    let need_vctx = !scope.add_headers.is_empty()
+        || !scope.sub_filter.is_empty()
+        || scope.ssi
+        || !scope.addition_before.is_empty()
+        || !scope.addition_after.is_empty()
+        || scope.image_filter.is_some();
+    let vctx_opt: Option<VarCtx> = if need_vctx {
+        let mut v = ctx.var_ctx();
+        v.status = status;
+        Some(v)
+    } else {
+        None
+    };
+    if let Some(vctx) = &vctx_opt {
+        for h in &scope.add_headers {
+            if !h.phase.is_empty() && !h.phase.eq_ignore_ascii_case("response") {
+                continue;
+            }
+            if status >= 400 && !h.always {
+                continue;
+            }
+            let value = vars::expand(&h.value, vctx);
+            if h.name.eq_ignore_ascii_case("server") {
+                continue; // Server 头由上面的 server_header 独占
+            }
+            if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(h.name.as_bytes()), HeaderValue::from_str(&value)) {
+                resp.headers.append(n, v);
+            }
         }
     }
-
-    // 3) 响应体过滤器（仅完整 body）
-    filters::apply_body_filters(resp, &vctx, &scope, &ctx.rt.base_dir);
+    if let Some(vctx) = &vctx_opt {
+        filters::apply_body_filters(resp, vctx, &scope, &ctx.rt.base_dir);
+    }
 
     // 4) 压缩
     let cc = &scope.compress;
@@ -1237,35 +1241,34 @@ async fn finalize(ctx: &mut Rctx, resp: &mut OutResp) {
 
 /// 限速 body：按字节令牌桶节流，分块 16 KiB
 fn throttle_body(body: RespBody, rate: u64, after: u64) -> RespBody {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<http_body::Frame<Bytes>, BoxError>>(2);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<BodyFrame, BoxError>>(2);
     tokio::spawn(async move {
         let mut body = body;
         let mut sent_total: u64 = 0;
         let start = Instant::now();
-        while let Some(frame) = body.frame().await {
-            match frame {
-                Ok(f) => {
-                    if let Some(data) = f.data_ref() {
-                        let mut off = 0usize;
-                        while off < data.len() {
-                            let chunk = data.slice(off..(off + 16384).min(data.len()));
-                            off += chunk.len();
-                            sent_total += chunk.len() as u64;
-                            if sent_total > after {
-                                let counted = sent_total - after;
-                                let expect = Duration::from_secs_f64(counted as f64 / rate as f64);
-                                let elapsed = start.elapsed();
-                                if expect > elapsed {
-                                    tokio::time::sleep(expect - elapsed).await;
-                                }
-                            }
-                            if tx.send(Ok(http_body::Frame::data(chunk))).await.is_err() {
-                                return;
+        while let Some(item) = body.next().await {
+            match item {
+                Ok(BodyFrame::Data(data)) => {
+                    let mut off = 0usize;
+                    while off < data.len() {
+                        let chunk = data.slice(off..(off + 16384).min(data.len()));
+                        off += chunk.len();
+                        sent_total += chunk.len() as u64;
+                        if sent_total > after {
+                            let counted = sent_total - after;
+                            let expect = Duration::from_secs_f64(counted as f64 / rate as f64);
+                            let elapsed = start.elapsed();
+                            if expect > elapsed {
+                                tokio::time::sleep(expect - elapsed).await;
                             }
                         }
-                    } else if let Ok(trailers) = f.into_trailers() {
-                        let _ = tx.send(Ok(http_body::Frame::trailers(trailers))).await;
+                        if tx.send(Ok(BodyFrame::Data(chunk))).await.is_err() {
+                            return;
+                        }
                     }
+                }
+                Ok(BodyFrame::Trailers(t)) => {
+                    let _ = tx.send(Ok(BodyFrame::Trailers(t))).await;
                 }
                 Err(e) => {
                     let _ = tx.send(Err(e)).await;
@@ -1274,11 +1277,8 @@ fn throttle_body(body: RespBody, rate: u64, after: u64) -> RespBody {
             }
         }
     });
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-    });
-    use http_body_util::BodyExt as _;
-    BodyExt::boxed(StreamBody::new(stream))
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
+    frame_stream(stream)
 }
 
 /// 供 static/proxy 等模块复用的小工具：解析目标 host:port

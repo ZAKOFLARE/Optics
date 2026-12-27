@@ -1,20 +1,51 @@
 //! 内部响应模型：完整 body（可做过滤/压缩）或流式 body 二选一。
+//! 流式 body 是自定义的帧流（Data / Trailers），不依赖 hyper / http-body。
 
 use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
-use http::{HeaderMap, Response, StatusCode};
-use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full};
+use http::{HeaderMap, StatusCode};
+use std::pin::Pin;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
-pub type RespBody = BoxBody<Bytes, BoxError>;
 
-pub fn full_body(b: impl Into<Bytes>) -> RespBody {
-    Full::new(b.into()).map_err(|never| match never {}).boxed()
+/// 响应/请求体的最小帧模型：数据帧 + 尾部 trailer（gRPC 需要）。
+pub enum BodyFrame {
+    Data(Bytes),
+    Trailers(HeaderMap),
 }
 
+/// 装箱帧流：`Send + 'static`，可直接在连接任务与后续处理器之间传递。
+pub type RespBody = Pin<Box<dyn Stream<Item = Result<BodyFrame, BoxError>> + Send>>;
+
 pub fn empty_body() -> RespBody {
-    full_body(Bytes::new())
+    Box::pin(futures_util::stream::empty())
+}
+
+pub fn full_body(b: impl Into<Bytes>) -> RespBody {
+    let b = b.into();
+    if b.is_empty() {
+        return empty_body();
+    }
+    Box::pin(futures_util::stream::iter(vec![Ok(BodyFrame::Data(b))]))
+}
+
+pub fn frame_stream<S>(s: S) -> RespBody
+where
+    S: Stream<Item = Result<BodyFrame, BoxError>> + Send + 'static,
+{
+    Box::pin(s)
+}
+
+/// 读完整个 body 成字节（忽略 trailers）
+pub async fn collect_body(mut body: RespBody) -> Result<Bytes, BoxError> {
+    let mut out = bytes::BytesMut::new();
+    while let Some(item) = body.next().await {
+        if let BodyFrame::Data(d) = item? {
+            out.extend_from_slice(&d);
+        }
+    }
+    Ok(out.freeze())
 }
 
 pub enum Payload {
@@ -68,17 +99,6 @@ impl OutResp {
     pub fn set_header(&mut self, name: &str, value: &str) {
         if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
             self.headers.insert(n, v);
-        }
-    }
-
-    pub fn into_response(self) -> Response<RespBody> {
-        let mut builder = Response::builder().status(self.status);
-        if let Some(h) = builder.headers_mut() {
-            *h = self.headers;
-        }
-        match self.body {
-            Payload::Full(b) => builder.body(full_body(b)).unwrap(),
-            Payload::Stream(b) => builder.body(b).unwrap(),
         }
     }
 }
