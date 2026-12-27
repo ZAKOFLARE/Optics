@@ -352,6 +352,33 @@ OPTICS_BIN=target/release/optics PROBE_BIN=tools/probe/target/debug/probe python
 
 ---
 
+## 性能基准（Optics 0.1.0 vs nginx 1.31.11）
+
+> **一句话：吞吐和多核扩展输给 nginx，稳定性（零错误率、抗 OOM、常驻内存）赢。**
+> 完整方法、脱敏汇总与逐档对比见 [`benchmarks/README.md`](benchmarks/README.md) / [`benchmarks/summary.csv`](benchmarks/summary.csv)。
+
+**环境**：两台同规格 ECS 分机（8 vCPU = 4 物理核 × 2 SMT AMD EPYC Zen 4 / 16 GiB / Debian 13 / 内核 6.12），同 VPC 内网直连（RTT ≈ 0.12 ms）；systemd cgroup v2 限制 `2c2g` 到 `8c16g` 五档；wrk 4.1.0 `-t8 -d20s --latency`，3 场景 × 5 档资源 × 9 并发档（10–32000）= 270 组，外加 8c16g 极限阶梯（16000–64000，30 组）。
+**配置**：nginx 1.31.11 源码编译（`worker_processes auto`=8、默认 `sendfile on`、`gzip level 5`、TLS 1.2/1.3）；Optics 0.1.0 官方 linux-gnu 预编译二进制（`worker_threads=0`→8、`reuseport=true`、`gzip level 5`、TLS 1.2/1.3、`alpn=["http/1.1"]`）。
+
+| 场景 | 2c2g | 4c4g | 8c16g | 结论 |
+| --- | ---: | ---: | ---: | --- |
+| plain（148 B keep-alive） | 103.6k vs **66.8k**（0.65x） | 203.3k vs **121.6k**（0.60x） | 414.5k vs **184.2k**（0.44x） | nginx 4.0x 线性扩展，Optics 仅 2.76x；单核 52k vs 24k req/s/core |
+| gzip（16,973 B 逐请求压 level 5） | 9.1k vs **7.0k**（0.77x） | 18.2k vs **15.2k**（0.84x） | 35.7k vs **18.1k**（0.51x） | 2c/4c 差 16%–28%，8 核被拉到约一半 |
+| tls（每请求完整握手） | 4.5k vs **10.3k**（**2.28x**） | 9.1k vs **15.0k**（**1.65x**） | 15.3k vs 14.9k（0.98x，客户端封顶） | 2c/4c 反超；8 核同速率下服务端 CPU 6.7 vs 4.4 核，单次握手更省 |
+
+**稳定性（这轮 Optics 明显更硬）**
+- 135 组矩阵出现错误/超时的组数：**nginx 45 组 vs Optics 7 组**（plain 10 vs 0、gzip 12 vs 4、tls 23 vs 3）。
+- 极限阶梯首次报错并发：nginx 三场景全部 **c=16000**；Optics plain **c=56000** / gzip **c=64000** / tls **c=48000**。
+- `tls 2c2g c=32000`：nginx 进程被 2G cgroup **OOM 杀死**（8.56 req/s，connect 错误 27 万）；同档 Optics 存活（4,163 req/s、598 MB、0 socket 错误）。
+- 常驻内存（c ≤ 500）：nginx 224–267 MB，Optics **7–47 MB**。
+
+**边界与原因（不藏）**
+- 极限高并发下 Optics 并不完美：c ≥ 32000 时每个连接缓冲让内存涨到 0.6–1.8 GB（高于 nginx 的 0.35–0.67 GB），plain c=64000 掉到 0.1k req/s；gzip 小资源档 c=32000 也有 read/timeout；TLS 的 8 核成绩受 wrk 客户端 8 核封顶（~15k/s）限制。
+- 吞吐吃亏主因：hyper body 抽象下无法 `sendfile(2)` 零拷贝（读入用户态再拷贝/组帧），且每请求经过 hyper 解析 + HeaderMap 克隆 + 路由链，固定开销比 nginx 的 C 状态机大；多核扩展掉速的具体来源（`open_file_cache` 全局 `Mutex` 争用 / runtime 调度 / 堆分配）尚未做 perf 验证，不写死结论。
+- TLS 反超来自 aws-lc-rs 更快的握手实现与会话缓存/票据；"稳定性更好"与 Rust 内存安全、无 GC、低常驻内存一致，但基准只能证明"这轮没出错、没被 OOM 杀"，无法单独量化语言安全的贡献。
+
+---
+
 ## 与 nginx 的已知差异 & 取舍（不藏）
 
 1. **正则引擎**：Rust `regex` 而非 PCRE2 —— RE2 语法，无环视/反向引用/递归；`rewrite` 内的 `$1..$9`、命名无关的捕获替换正常。
