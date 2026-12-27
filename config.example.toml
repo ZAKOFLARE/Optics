@@ -1,0 +1,511 @@
+# ============================================================================
+# Optics 配置样例 —— 复制成 optics.toml 按需启用
+# 设计原则：配置里出现的开关必须真的生效；拼错的键会被 `optics -t` 直接拒绝
+# （deny_unknown_fields），不会静默忽略。
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+# 全局
+# ---------------------------------------------------------------------------
+[server]
+# 数据面 worker 线程数；0 = CPU 核数。配合 reuseport，每个线程各自 accept 一份监听套接字
+worker_threads = 0
+reuseport = true
+# 自定义 `Server:` 响应头（含转发响应）。空串 = 完全不发这个头（不泄露版本）
+server_header = "optics"
+log_level = "info"                 # error | warn | info | debug | trace
+error_log = ""                     # 空 = stderr；"off" = 关闭；也可写文件路径（相对配置文件目录）
+access_log = ""                    # 空/"off" = 关闭；"stdout"/"stderr" 可写；否则为文件路径
+access_log_format = "combined"     # combined | common | json | [log_formats] 里的名字 | 自定义变量模板
+access_log_buffer = 0              # >0 时按该字节数缓冲（0 = 每条 flush）
+access_log_if = ""                 # 条件表达式，如 "$status >= 400"；空 = 总是记录
+client_header_timeout_secs = 15
+client_max_body_size = 16777216    # 请求体上限（字节），超限 413
+http2 = true                       # h2c 嗅探 + TLS ALPN h2 总开关
+graceful_shutdown_ms = 10000       # 收到退出信号后等在途连接的最长时间
+# 上游连接池默认值（命名 upstream 可用 keepalive 覆盖）
+upstream_keepalive_secs = 30
+upstream_keepalive_max = 64
+proxy_connect_timeout_ms = 5000
+proxy_read_timeout_ms = 60000
+resolver_ttl_secs = 30             # 上游域名解析刷新周期（动态 DNS）
+# 全局默认错误页（location 的 error_page 会覆盖）
+# error_page = [{ code = 404, uri = "/404.html" }, { code = 502, uri = "/50x.html" }]
+# 全局默认压缩
+[server.compress]
+enabled = true
+gzip = true
+brotli = true
+zstd = false
+level = 5                          # 1..9；brotli 用同一档（质量 1..9），zstd 1..19
+min_length = 256
+max_length = 16777216
+types = ["text/html", "text/plain", "text/css", "application/json", "application/javascript", "image/svg+xml"]
+vary = true
+
+# open_file_cache：文件元数据 + 小文件内容的 LRU 缓存（mtime/大小变化在 valid_secs 后失效）
+[open_file_cache]
+max = 4096                         # 0 = 关闭
+inactive_secs = 30
+valid_secs = 30
+min_uses = 1                       # 同一路径至少被请求几次才进缓存
+max_file_bytes = 1048576
+max_bytes = 67108864
+
+# 自定义日志格式（供 access_log_format 引用；值里可写任意变量）
+[log_formats]
+short = '$remote_addr "$request" $status $body_bytes_sent'
+
+# Control API（JSON）：GET /status、GET /config、GET /healthz、POST /reload
+[control]
+listen = "127.0.0.1:9100"          # 空 = 关闭
+allow = ["127.0.0.0/8"]
+
+# ---------------------------------------------------------------------------
+# 命名缓存（proxy_cache / fastcgi_cache / uwsgi_cache / scgi_cache 共用）
+# ---------------------------------------------------------------------------
+[caches.assets]
+max_bytes = 67108864
+max_entries = 8192
+inactive_secs = 600
+
+# ---------------------------------------------------------------------------
+# 变量表：map / geo / split_clients
+# ---------------------------------------------------------------------------
+[maps.backend_by_env]
+source = "$http_x_env"
+default = "app"
+[[maps.backend_by_env.rules]]
+match = "exact"
+pattern = "staging"
+value = "app_staging"
+[[maps.backend_by_env.rules]]
+match = "prefix"
+pattern = "/v2"
+value = "app_v2"
+[[maps.backend_by_env.rules]]
+match = "wildcard"
+pattern = "api-*"
+value = "app_api"
+[[maps.backend_by_env.rules]]
+match = "regex"
+pattern = "^team-[0-9]+$"
+value = "app_team"
+
+[geos.netzone]
+source = "$remote_addr"
+default = "public"
+[[geos.netzone.rules]]
+cidr = "10.0.0.0/8"
+value = "intranet"
+[[geos.netzone.rules]]
+cidr = "127.0.0.0/8"
+value = "loopback"
+
+[split_clients.canary]
+source = "$remote_addr"
+[[split_clients.canary.buckets]]
+weight = 90
+value = "stable"
+[[split_clients.canary.buckets]]
+weight = 10
+value = "canary"
+
+# ---------------------------------------------------------------------------
+# 限流区
+# ---------------------------------------------------------------------------
+[limit_req_zones.api]
+key = "$remote_addr"               # 限流键模板
+rate = 20.0                        # 每秒请求数（支持小数）
+[limit_conn_zones.perip]
+key = "$remote_addr"               # 并发数上限在 location 的 limit_conn 里给
+
+# ---------------------------------------------------------------------------
+# 命名上游池（负载均衡 + 被动健康检查 + 动态 DNS + 连接池）
+# ---------------------------------------------------------------------------
+[upstreams.app]
+strategy = "least_time"            # rr | wrr | iphash | hash | least_conn | random | least_time
+hash_key = "$request_uri"          # hash 策略的键模板
+keepalive = 16                     # 每个节点的空闲 keepalive 连接池上限（0 = 关闭池化）
+keepalive_timeout_secs = 30
+# resolve = true 时按 server.resolver_ttl_secs 周期性重解析（地址写域名）
+[[upstreams.app.servers]]
+address = "127.0.0.1:8081"
+weight = 3
+max_fails = 2                      # 被动健康检查：窗口内失败次数
+fail_timeout_secs = 10             # 达到 max_fails 后冷却时长
+[[upstreams.app.servers]]
+address = "app2.internal:8081"
+weight = 1
+resolve = true
+[[upstreams.app.servers]]
+address = "127.0.0.1:8082"
+backup = true                      # 主节点全挂时才启用
+
+# ---------------------------------------------------------------------------
+# 监听器
+# ---------------------------------------------------------------------------
+[[listeners]]
+name = "http"
+address = "0.0.0.0:8080"
+# proxy_protocol = true            # 接受 PROXY protocol v1/v2（真实客户端地址进 $remote_addr）
+# redirect_https = true            # 明文 HTTP 一律 301 到 https://$host:<https_port>$request_uri
+# https_port = 443
+
+[[listeners]]
+name = "https"
+address = "0.0.0.0:8443"
+protocol = "https"
+[listeners.tls]
+cert = "certs/fullchain.pem"       # 留空且 self_signed = true 时自动生成自签证书（落盘 <配置目录>/.optics-tls/）
+key = "certs/privkey.pem"
+min_version = "1.2"                # "1.2" | "1.3"
+max_version = "1.3"
+# 密钥交换组，按优先级。留空 = 默认 ["x25519mlkem768","x25519","secp256r1","secp384r1"]
+# —— 默认第一项就是后量子混合 X25519MLKEM768（量子加密）。
+# 可选：x25519mlkem768 | secp256r1mlkem768 | secp384r1mlkem1024 | mlkem768 | mlkem1024 |
+#       x25519 | secp256r1 | secp384r1
+key_exchange = ["x25519mlkem768", "x25519", "secp256r1", "secp384r1"]
+# cipher_suites = ["TLS13_AES_256_GCM_SHA384", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"]
+alpn = ["h2", "http/1.1"]
+session_cache_size = 1024
+session_tickets = true
+self_signed = true
+self_signed_days = 365
+san = ["example.com", "www.example.com"]
+quic = true                        # HTTP/3 over QUIC（UDP，同一地址；强制 TLS1.3 + ALPN h3）
+# quic_listen = "0.0.0.0:8443"     # UDP 监听地址，留空跟 address 同端口
+alt_svc_max_age = 86400            # HTTPS 响应带 Alt-Svc: h3=":8443"; ma=86400；0 = 不通告
+cert_reload_secs = 2               # 每次握手前最多每 N 秒检查证书 mtime，变化即热加载（失败保留旧证书）
+# 额外 SNI 证书（一张证书可覆盖多个域名，支持 *.example.com）
+# [[listeners.tls.certs]]
+# cert = "certs/alt.pem"
+# key = "certs/alt.key"
+# domains = ["alt.example.com", "*.alt.example.com"]
+
+# ---------------------------------------------------------------------------
+# 虚拟主机（按 Host / SNI 选择；同一监听器上未命中走 default 或第一个）
+# ---------------------------------------------------------------------------
+[[servers]]
+name = "main"
+listen = ["0.0.0.0:8080", "0.0.0.0:8443"]
+hosts = ["example.com", "www.example.com"]
+default = true
+# 站点级 Server 头：覆盖全局；空串 = 该站点不发 Server 头
+server_header = "optics"
+root = "/srv/www"
+index = ["index.html", "index.htm"]
+autoindex = false
+error_page = [
+  { code = 404, uri = "/404.html" },              # 404 时内部跳转，最终状态码仍为 404
+  { code = 410, uri = "@gone" },                  # @名字 引用命名 location
+  { codes = [500, 502, 503], uri = "/50x.html", status = 0 },  # status = 0 用页面自身状态码
+]
+add_header = [
+  { name = "X-Frame-Options", value = "SAMEORIGIN" },
+  { name = "X-Request-Host", value = "$host", always = true },  # always = 4xx/5xx 也加
+]
+# 按顺序求值；命中第一条后跳过后续 add_header？不——add_header 全部追加（同名可多条）
+# 可选：站点级访问控制/认证/限流（被 location 覆盖）
+# allow = ["10.0.0.0/8"]
+# deny  = ["all"]
+# auth_basic = "Restricted"
+# auth_basic_user_file = "htpasswd"
+# satisfy = "all"                  # all | any
+# auth_request = "/auth"           # 子请求鉴权：2xx 放行；401/403 透传状态
+# limit_req = [{ zone = "api", burst = 20, nodelay = true, status = 429 }]
+# limit_conn = [{ zone = "perip", limit = 32, status = 503 }]
+# limit_rate = 0                   # 字节/秒；0 = 不限
+# access_log = "logs/main.log"
+# access_log_format = "combined"
+# access_log_if = "$status >= 400"
+
+# 1) 静态文件 + 条件请求 + Range + 压缩 + gzip_static + open_file_cache
+[[servers.locations]]
+name = "static"
+path = "/"
+root = "/srv/www"
+index = ["index.html"]
+etag = true
+autoindex = true
+autoindex_format = "html"          # html | json | xml
+autoindex_exact_size = true
+autoindex_localtime = false
+gzip_static = "on"                 # off | on | always（.br / .gz 预压缩文件）
+open_file_cache = true
+directio = 0                       # >0 且文件不小于该值时尝试 O_DIRECT 对齐读（失败自动回退）
+compress = { enabled = true, gzip = true, brotli = true, zstd = false, min_length = 256, level = 5 }
+# server_header = ""               # 也可以按 location 覆盖 Server 头
+sub_filter = [{ search = "example", replacement = "示例", once = false, case_insensitive = false }]
+sub_filter_types = ["text/html"]
+sub_filter_once = false
+addition_before = "<!-- injected before -->"
+addition_after = "<!-- injected after -->"
+addition_types = ["text/html"]
+ssi = true                         # SSI：include virtual/file、echo var、set、if/else/endif
+image_filter = "off"               # resize W H | scale W H | crop W H | rotate 90|180|270 | quality N | webp | off
+image_filter_buffer = 10485760
+image_filter_quality = 85
+add_header = [{ name = "X-Site", value = "static" }]
+access_log = "logs/static.log"
+access_log_format = "short"
+access_log_if = "$status >= 400"
+
+# 2) try_files：按顺序找文件，最后一项是回退 URI / =状态码 / @命名
+[[servers.locations]]
+name = "spa"
+path = "/spa/"
+root = "/srv/www/spa"
+try_files = ["$uri", "$uri/", "/spa/index.html"]
+
+[[servers.locations]]
+name = "exact"
+match = "exact"
+path = "/only"
+alias = "/srv/www/hello.txt"
+
+# 3) 反向代理 + 头改写 + 负载均衡 + 缓存 + 健康检查
+[[servers.locations]]
+name = "api"
+path = "/api/"
+proxy_pass = "app"                 # 引用 [upstreams.app]；也可写 http://127.0.0.1:8081 或 http://app/prefix/
+proxy_set_header = [
+  "Host: $host",
+  "X-Real-IP: $remote_addr",
+  "X-Forwarded-For: $proxy_add_x_forwarded_for",
+  "X-Forwarded-Proto: $scheme",
+  "X-Env: $backend_by_env",
+]
+proxy_hide_header = ["X-Internal-Token"]
+proxy_http_version = "1.1"         # "1.1" | "1.0" | "2"（2 = h2c 或 TLS ALPN h2）
+proxy_buffering = true             # false = 流式透传（保留 trailers，适合 SSE/gRPC）
+proxy_request_buffering = true     # false = 请求体流式透传给上游
+proxy_intercept_errors = true      # 上游 4xx/5xx 也走 error_page
+proxy_next_upstream = ["error", "timeout", "http_502", "http_503"]
+proxy_connect_timeout_ms = 2000
+proxy_read_timeout_ms = 30000
+proxy_cache = "assets"
+proxy_cache_key = "$scheme://$host$request_uri"
+proxy_cache_valid = ["200 302 10m", "404 1m"]
+proxy_cache_methods = ["GET", "HEAD"]
+proxy_cache_lock = true
+proxy_cache_lock_timeout_ms = 5000
+proxy_ignore_cache_control = false # true = 无视上游 Cache-Control/Set-Cookie 一律按缓存规则存
+proxy_ignore_headers = ["set-cookie"]
+slice = 0                          # >0 且启用 proxy_cache：按固定字节分片 Range 回源/缓存（大文件）
+# 上游 TLS（proxy_pass = "https://..." 时自动启用，或 http 地址显式 proxy_ssl = true）
+# proxy_ssl = false
+# proxy_ssl_verify = true
+# proxy_ssl_name = "backend.internal"
+# proxy_ssl_ca_file = "certs/ca.pem"
+# proxy_ssl_server_name = true
+
+# 4) gRPC 透传（h2c / h2 + trailers 保留）
+[[servers.locations]]
+name = "grpc"
+path = "/demo.Echo/"
+grpc_pass = "grpc://127.0.0.1:50051"   # grpcs:// 走 TLS
+proxy_buffering = false
+proxy_request_buffering = false
+
+# 5) FastCGI / SCGI / uWSGI
+[[servers.locations]]
+name = "php"
+path = "/index.php"
+root = "/srv/www"
+fastcgi_pass = "unix:/run/php/php-fpm.sock"
+fastcgi_split_path_info = "^(.+?\\.php)(/.*)$"
+fastcgi_param = [
+  "SCRIPT_FILENAME $document_root$fastcgi_script_name",
+  "PATH_INFO $fastcgi_path_info",
+  "QUERY_STRING $query_string",
+]
+fastcgi_read_timeout_ms = 30000
+fastcgi_cache = "assets"
+fastcgi_cache_key = "$scheme://$host$request_uri"
+fastcgi_cache_valid = ["200 60s"]
+fastcgi_cache_lock = true
+
+[[servers.locations]]
+name = "uwsgi"
+path = "/uwsgi/"
+uwsgi_pass = "127.0.0.1:3031"
+uwsgi_param = ["UWSGI_FILE app:app"]
+uwsgi_cache = "assets"
+uwsgi_cache_valid = ["200 60s"]
+
+[[servers.locations]]
+name = "scgi"
+path = "/scgi/"
+scgi_pass = "127.0.0.1:4000"
+scgi_param = ["SCGI_APP main"]
+scgi_cache = "assets"
+scgi_cache_valid = ["200 60s"]
+
+# 6) WebDAV（PUT / DELETE / MKCOL / COPY / MOVE / PROPFIND / OPTIONS）
+[[servers.locations]]
+name = "dav"
+path = "/dav/"
+root = "/srv/www/dav"
+dav = true
+dav_methods = ["PUT", "DELETE", "MKCOL", "COPY", "MOVE", "PROPFIND"]
+create_full_put_path = true
+
+# 7) mp4 / flv 伪流（?start=秒[&end=秒]，定位到关键帧字节偏移返回 206）
+[[servers.locations]]
+name = "mp4"
+path = "/media/mp4/"
+root = "/srv/media"
+mp4 = true
+[[servers.locations]]
+name = "flv"
+path = "/media/flv/"
+root = "/srv/media"
+flv = true
+
+# 8) 重写 / if / set / map / geo / split_clients / 谓词 location
+[[servers.locations]]
+name = "legacy"
+path = "/legacy/"
+rewrite = [
+  { regex = "^/legacy/(.*)$", replacement = "/v2/$1", flag = "last" },   # last | break | redirect | permanent
+]
+
+[[servers.locations]]
+name = "canary"
+path = "/canary/"
+set = [{ var = "bucket", value = "$canary" }]
+add_header = [{ name = "X-Canary", value = "$bucket" }]
+return = "301 https://$host/v2/$request_uri"     # 只能写状态码或 "状态码 文本/URL"
+
+[[servers.locations]]
+name = "debug-if"
+match = "predicate"
+when = [
+  { field = "header", name = "x-debug", op = "eq", value = "1" },
+  { field = "remote_addr", op = "in_cidr", value = "10.0.0.0/8" },
+]
+return = "200 debug"
+
+[[servers.locations]]
+name = "json-api"
+path = "/json-api/"
+json_fields = [
+  { var = "json_user_id", path = "user.id" },
+  { var = "json_user_name", path = "user.name" },
+]
+proxy_pass = "http://127.0.0.1:8081"
+proxy_set_header = ["X-User-Id: $json_user_id", "X-User-Name: $json_user_name"]
+
+# 9) 访问控制 / 认证 / 全局限流
+[[servers.locations]]
+name = "admin"
+path = "/admin/"
+proxy_pass = "http://127.0.0.1:9000"
+access = [{ action = "allow", cidr = "10.0.0.0/8" }, { action = "deny", cidr = "all" }]
+auth_basic = "Admin"
+auth_basic_user_file = "htpasswd"
+satisfy = "all"                    # all = 访问名单与口令都要过；any = 任一通过
+auth_request = "/auth-check"
+limit_req = [{ zone = "api", burst = 5, nodelay = true, status = 429 }]
+limit_conn = [{ zone = "perip", limit = 8, status = 503 }]
+limit_rate = 1048576               # 字节/秒
+limit_rate_after = 65536
+
+[[servers.locations]]
+name = "auth-check"
+path = "/auth-check"
+internal = true                    # 只能被 auth_request / error_page / mirror 等内部触达
+return = "401"
+[[servers.locations.if]]
+when = [{ field = "header", name = "x-auth-token", op = "eq", value = "secret" }]
+return = "204"
+
+# 10) 状态页 + mirror 子请求
+[[servers.locations]]
+name = "status"
+path = "/stub"
+stub_status = true
+
+[[servers.locations]]
+name = "mirrored"
+path = "/write/"
+proxy_pass = "http://127.0.0.1:8081"
+mirror = ["/audit-sink"]           # 后台异步发一份相同请求（不阻塞、不影响主响应）
+
+[[servers.locations]]
+name = "audit-sink"
+path = "/audit-sink"
+internal = true
+proxy_pass = "http://127.0.0.1:9001"
+
+# ---------------------------------------------------------------------------
+# L4 stream：TCP/UDP 代理、PROXY protocol、ssl_preread（SNI/ALPN 路由）、stream TLS
+# ---------------------------------------------------------------------------
+[[streams]]
+name = "mysql"
+protocol = "tcp"
+listen = "0.0.0.0:3306"
+proxy_pass = "10.0.0.5:3306"
+proxy_protocol = "v1"              # off | v1 | v2（发给上游）
+connect_timeout_ms = 5000
+proxy_timeout_secs = 3600
+
+[[streams]]
+name = "dns-udp"
+protocol = "udp"
+listen = "0.0.0.0:5353"
+proxy_pass = "udp://10.0.0.53:53"
+udp_session_timeout_secs = 30
+
+[[streams]]
+name = "sni-split"
+protocol = "tcp"
+listen = "0.0.0.0:4433"
+ssl_preread = true                 # 预读 ClientHello，不终止 TLS
+routes = [
+  { sni = "a.example.com", proxy_pass = "10.0.0.10:443" },
+  { alpn = "h2", proxy_pass = "10.0.0.11:443" },
+  { default = true, proxy_pass = "10.0.0.12:443" },
+]
+
+[[streams]]
+name = "tls-terminate-l4"
+protocol = "tcp"
+listen = "0.0.0.0:18443"
+proxy_pass = "10.0.0.20:9000"
+[streams.tls]
+cert = "certs/fullchain.pem"
+key = "certs/privkey.pem"
+key_exchange = ["x25519mlkem768", "x25519"]
+# proxy_ssl = true + proxy_ssl_alpn = ["h2"] 可让上游侧也走 TLS/ALPN
+# upstream = "app" 可引用命名 upstream 做 TCP 负载均衡
+
+# ---------------------------------------------------------------------------
+# 邮件代理：POP3 / IMAP / SMTP，STARTTLS 卸载 / 隐式 TLS / PROXY protocol
+# ---------------------------------------------------------------------------
+# [[mail]]
+# name = "smtp-starttls"
+# protocol = "smtp"
+# listen = "0.0.0.0:25"
+# proxy_pass = "127.0.0.1:10025"
+# proxy_protocol = "v1"
+# starttls_terminate = true          # 客户端侧 TLS 卸载在网关，网关→上游明文（nginx mail 模型）
+# [mail.tls]
+# cert = "certs/mail.pem"
+# key = "certs/mail.key"
+# key_exchange = ["x25519mlkem768", "x25519"]
+# 隐式 TLS 端口（SMTPS 465 / IMAPS 993 / POP3S 995）：配 [mail.tls] 且 starttls_terminate = false
+
+# ---------------------------------------------------------------------------
+# CONNECT 正向代理（nginx tunnel 模块等价物）
+# ---------------------------------------------------------------------------
+# [[tunnels]]
+# name = "egress"
+# listen = "127.0.0.1:3128"
+# auth_basic = "Egress Proxy"
+# auth_basic_user_file = "htpasswd"
+# allow = ["10.0.0.0/8"]
+# deny_private = true                # 拒绝连回环/私网/链路本地/元数据地址（防 SSRF）
+# connect_timeout_ms = 10000
+# proxy_timeout_secs = 600

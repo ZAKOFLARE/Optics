@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: 构建 ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu,  apt: "",                 bin: optics }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, apt: "musl-tools",       bin: optics }
+          - { os: ubuntu-latest, target: x86_64-pc-windows-gnu,     apt: "mingw-w64",        bin: optics.exe, ext: ".exe" }
+          - { os: macos-latest,  target: aarch64-apple-darwin,      apt: "",                 bin: optics }
+          - { os: macos-latest,  target: x86_64-apple-darwin,       apt: "",                 bin: optics }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装交叉编译依赖
+        if: matrix.apt != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.apt }}
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: 缓存 Cargo 构建产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: 构建（release）
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: 整理产物
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
+             "dist/optics-${{ matrix.target }}${{ matrix.ext }}"
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: optics-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: 发布 GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载全部产物
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 创建 Release 并附加二进制
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

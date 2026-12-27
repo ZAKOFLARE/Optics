@@ -1,0 +1,11 @@
+/target
+/tools/probe/target
+/dist
+/.workbuddy
+*.pid
+.optics-tls/
+logs/
+
+# 本地服务器连接信息与云控制台导出，不入库
+/*.txt
+/ecs_sgRule_*.json

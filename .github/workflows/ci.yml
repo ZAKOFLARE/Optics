@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Clippy / 单元测试 / 端到端测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: 缓存 Cargo 构建产物
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy（warning 即失败）
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: 单元测试
+        run: cargo test --locked
+
+      - name: 构建 optics 与测试探针 probe
+        run: |
+          cargo build --locked
+          cargo build --locked --manifest-path tools/probe/Cargo.toml
+
+      - name: 端到端测试（真实二进制 + 真实 socket）
+        run: |
+          python3 tests/run_tests.py \
+            --bin target/debug/optics \
+            --probe tools/probe/target/debug/probe \
+            --dir "$RUNNER_TEMP/optics-test"
